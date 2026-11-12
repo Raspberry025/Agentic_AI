@@ -1,0 +1,2 @@
+Hello, this is a test text, for the agent. It must be able to locate the file, read its contents and summarize its findings.
+Good Luck!
