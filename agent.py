@@ -1,6 +1,6 @@
 import requests
 import json
-
+from ddgs import DDGS
 # ==========================================
 # 1. TOOL DEFINITIONS & IMPLEMENTATIONS
 # ==========================================
@@ -12,9 +12,24 @@ def read_local_file(filepath: str) -> str:
     except Exception as e:
         return f"Error reading file: {str(e)}"
 
-def web_search_mock(query: str) -> str:
-    """Mock web search. (You will replace this later)."""
-    return f"Mock search results for: '{query}'. (Implement real search here)"
+def web_search(query: str) -> str:
+    try:
+        with DDGS() as ddgs:
+            raw_results = [r for r in ddgs.text(query, max_results=3)]
+
+            if not raw_results:
+                return "SYSTEM_MESSAGE: No search results found for this query."
+
+            formatted_results = f"Search rsults for '{query}':\n"
+            for i, result in enumerate(raw_results, start=1):
+                title = result.get('title', 'No Title')
+                body = result.get('body','No Description')
+                link = result.get('href', 'No Link')
+                formatted_results += f"{i}. {title}\n Summary: {body}\n Source: {link}\n\n"
+
+            return formatted_results
+    except Exception as e:
+        return f"SYSTEM_ERROR: Web search failed. Error: {str(e)}"
 
 # This JSON schema tells the LLM *how* it is allowed to use the tools.
 TOOLS = [
@@ -35,7 +50,7 @@ TOOLS = [
     {
         "type": "function",
         "function": {
-            "name": "web_search_mock",
+            "name": "web_search",
             "description": "Searches the internet for a given query.",
             "parameters": {
                 "type": "object",
@@ -51,13 +66,13 @@ TOOLS = [
 # Map string names to actual Python functions
 AVAILABLE_FUNCTIONS = {
     "read_local_file": read_local_file,
-    "web_search_mock": web_search_mock
+    "web_search": web_search
 }
 
 # ==========================================
 # 2. THE AGENT BRAIN (REACT LOOP)
 # ==========================================
-def run_agent(user_input: str, model: str = "phi4-mini:3.8b"):
+def run_agent(user_input: str, model: str = "qwen2.5:3b"):
     # Initialize conversation history
     messages = [{"role": "user", "content": user_input}]
 
@@ -126,5 +141,5 @@ if __name__ == "__main__":
     print(f"\n[FINAL ANSWER] {response}")
 
     # Test 2: Tool that doesn't exist (to see how it handles it)
-    response = run_agent("What is the capital of France? Use the web_search_mock tool.")
+    response = web_search("Current Population of Tokyo?")
     print(f"\n[FINAL ANSWER] {response}")
