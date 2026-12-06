@@ -1,5 +1,9 @@
 import os
+from dotenv import load_dotenv
 import ctypes
+
+load_dotenv()
+name = os.getenv("USER_NAME", "the user")
 cuda_lib_path = "./myenv/lib/python3.14/site-packages/nvidia/cublas/lib/libcublas.so.12"
 
 if os.path.exists(cuda_lib_path):
@@ -39,7 +43,7 @@ def listen_and_transcribe():
     segments, info = model.transcribe(audio_float32,
         beam_size=5,
         language="en",
-        initial_prompt="The speaker's name is Sambid Shrestha. He is learning to build AI Agents."
+        initial_prompt=f"The speaker's name is {name}. He is learning to build AI Agents."
     )
     return " ".join([s.text for s in segments]).strip()
 

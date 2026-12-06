@@ -1,0 +1,7 @@
+faster-whisper
+sounddevice
+scipy
+ddgs
+requests
+numpy
+python-dotenv

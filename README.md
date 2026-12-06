@@ -40,7 +40,7 @@ source myenv/bin/activate
 ### 3. Install Python Packages
 Install the core libraries for the agent, audio processing, and web searching:
 ```bash
-pip install faster-whisper sounddevice scipy ddgs requests numpy
+pip install faster-whisper sounddevice scipy ddgs requests numpy python-dotenv
 ```
 
 ### 4. Pull Local AI Models
@@ -65,6 +65,13 @@ wget -O en_US-lessac-medium.onnx.json https://huggingface.co/rhasspy/piper-voice
 ```
 
 ## ⚙️ How to Run
+
+Create a local `.env` file (kept out of git) for personal settings:
+
+```bash
+cp .env.example .env
+# then edit .env, e.g. USER_NAME="Your Name"
+```
 
 Ensure Ollama is running in the background, then activate your virtual environment and run the agent:
 
@@ -99,12 +106,14 @@ When playing audio via `aplay`, you may see a wall of red text like `ALSA lib pc
 ```text
 My_Agent/
 ├── agent.py                  # Main application & ReAct loop
-├── myenv/                    # Python virtual environment
-├── piper/                    # Piper TTS CLI binary
-├── en_US-lessac-medium.onnx  # Piper voice model
+├── test_audio/               # STT/TTS helpers
 ├── notes.txt                 # Test file for the read_local_file tool
+├── .env.example              # Example local config (copy to .env)
+├── requirements.txt          # Python dependencies
 └── README.md                 # This file
 ```
+
+Local-only (ignored/downloaded): `myenv/`, `piper/`, `*.onnx`, `output.wav`, `.env`.
 
 ## 🧠 Future Improvements
 *   **Voice Activity Detection (VAD):** Replace the hardcoded 5-second recording timer with Silero VAD to stop recording the exact millisecond the user stops speaking.

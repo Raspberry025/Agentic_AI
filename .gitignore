@@ -1,0 +1,29 @@
+# Environment / secrets
+.env
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Virtual environments
+myenv/
+.venv/
+venv/
+
+# Local runtime artifacts
+output.wav
+output.raw
+
+# Local models / binaries / bundles (download via README)
+piper/
+piper_linux_x86_64.tar.gz
+*.onnx
+*.onnx.json
+
+# Editor / machine-specific
+.zed/
+.vscode/
+.idea/
+.DS_Store
