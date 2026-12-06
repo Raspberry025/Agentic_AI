@@ -1,9 +1,53 @@
 import requests
 import json
 from ddgs import DDGS
+import io
+import os
+import subprocess
+import numpy as np
+from scipy.io.wavfile import read as wav_read, write as wav_write
+from test_audio.test_tts import speak_text
+from test_audio.test_stt import listen_and_transcribe
+
 # ==========================================
 # 1. TOOL DEFINITIONS & IMPLEMENTATIONS
 # ==========================================
+def speak_text(text: str):
+    print(f"🗣️ Speaking: {text}")
+
+    #Path to the piper binary and voice model
+    piper_binary = "./piper/piper"
+    voice_model = "en_US-lessac-medium.onnx"
+    output_file = "output.wav"
+
+    #Check if binary exists
+    if not os.path.exists(piper_binary):
+        print("[WARNING] PIPER BINARY NOT FOUND. FALLING BACK TO ROBO-VOICE.")
+        subprocess.run(["enspeak-ng", "-s", "150", text], check = True, stderr=subprocess.DEVNULL)
+        return
+
+    try:
+        #Calling Piper CLI
+        #Passing text via stdin (input=text.encode('utf-8'))
+        subprocess.run(
+            [piper_binary, "--model", voice_model, "--output_file", output_file],
+            input=text.encode('utf-8'),
+            check=True,
+            stderr=subprocess.DEVNULL
+        )
+        subprocess.run(["aplay", "-q", "output.wav"], check=True,stderr=subprocess.DEVNULL)
+        return
+    except Exception as e:
+            print(f"[WARNING] piper failed ({e}). Falling back to ROBO-VOICE🤖")
+
+    # Bypass Python wrappers entirely. Call the Linux binary directly.
+    # -s 150 sets the speed to 150 words per minute so it doesn't sound too slow.
+    try:
+        subprocess.run(["espeak-ng", "-s", "150", text], check=True, stderr=subprocess.DEVNULL)
+    except FileNotFoundError:
+        # Fallback just in case your system names it 'espeak'
+        subprocess.run(["espeak", "-s", "150", text], check=True)
+
 def read_local_file(filepath: str) -> str:
     """Reads the content of a local text file."""
     try:
@@ -84,7 +128,7 @@ def run_agent(user_input: str, model: str = "qwen2.5:3b"):
         "messages": messages,
         "tools": TOOLS,
         "stream": False
-    }).json()
+    }, timeout = 300).json()
 
     if "error" in response:
         print(f"[SYSTEM ERROR] Ollama failed: {response['error']}")
@@ -125,21 +169,21 @@ def run_agent(user_input: str, model: str = "qwen2.5:3b"):
                 "model": model,
                 "messages": messages,
                 "stream": False
-            }).json()
+            }, timeout=300).json()
 
-            return final_response["message"]["content"]
+            final_text = final_response["message"]["content"]
+
+            speak_text(final_text)
+            return final_text
 
     # If no tool was needed, just return the direct answer
-    return assistant_message["content"]
-
+    final_text = assistant_message["content"]
+    speak_text(final_text)
+    return final_text
 # ==========================================
 # 3. EXECUTION
 # ==========================================
 if __name__ == "__main__":
-    # Test 1: File reading
-    response = run_agent("Read the file 'HOORAH.txt' and summarize what it says.")
-    print(f"\n[FINAL ANSWER] {response}")
-
-    # Test 2: Tool that doesn't exist (to see how it handles it)
-    response = web_search("Current Population of Tokyo?")
+    #Listening and Transcribing
+    response = run_agent(listen_and_transcribe())
     print(f"\n[FINAL ANSWER] {response}")
