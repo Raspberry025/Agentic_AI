@@ -1,53 +1,143 @@
-import requests
 import json
-from ddgs import DDGS
-import io
+import threading
 import os
 import subprocess
-import numpy as np
-from scipy.io.wavfile import read as wav_read, write as wav_write
+import sqlite3
+import warnings
+from ddgs import DDGS
+from langchain_ollama import ChatOllama
+from langchain_core.tools import tool
+from langgraph.prebuilt import create_react_agent
+from langgraph.checkpoint.sqlite import SqliteSaver
+
+#Import your existing audio modules
 from test_audio.test_tts import speak_text
 from test_audio.test_stt import listen_and_transcribe
 
+warnings.filterwarnings("ignore", category=DeprecationWarning, message=".*create_react_agent.*")
+
+#=============================================
+# 0. Long Term Memory Manager (Facts Storage)
+# ============================================
+FACTS_FILE="nitro_facts.json"
+
+def load_facts() -> list:
+    """Loads known facts about the user from the local storage."""
+    if os.path.exists(FACTS_FILE):
+        with open(FACTS_FILE, 'r', encoding='utf-8') as f:
+            return json.load(f)
+    return[]
+
+def save_fact(new_fact: str):
+    """Avoids redundancy and saves new facts."""
+    facts = load_facts()
+    #Redundancy check
+    if not any(new_fact.lower() in existing.lower() for existing in facts):
+        facts.append(new_fact)
+        with open(FACTS_FILE, 'w', encoding='utf-8') as f:
+            json.dump(facts, f, indent=2)
+        print(f"\n[MEMORY] New fact Saved: '{new_fact}")
+
+def extract_and_remember(user_input: str, agent_response: str):
+    """Extracts permanent facts, optimized for small 3B models."""
+    print("\n" + "="*60)
+    print("[MEMORY] 🔍 STARTING EXTRACTION PROCESS")
+
+    # Simplified, direct prompt for small models
+    extraction_prompt = f"""Identify any new, permanent facts about the user from this conversation (e.g., name, projects, hardware, preferences).
+List each fact on a new line starting with a dash (e.g., "- User is building a home server").
+If there are absolutely no new facts, reply with exactly: NO_FACTS
+
+User: {user_input}
+Agent: {agent_response}
+"""
+
+    try:
+        from langchain_ollama import ChatOllama
+        extractor_llm = ChatOllama(model="qwen2.5:3b", temperature=0.1)
+
+        print("[MEMORY] 🧠 Calling LLM...")
+        response = extractor_llm.invoke(extraction_prompt)
+        raw_text = response.content.strip()
+
+        print(f"[MEMORY] LLM Raw Output:\n{raw_text}")
+
+        # 1. Check for the no-facts keyword first (case-insensitive)
+        if "NO_FACTS" in raw_text.upper() or not raw_text.strip():
+            print("[MEMORY] ℹ️ LLM indicated no new facts.")
+            print("="*60 + "\n")
+            return
+
+        # 2. Parse bullet points
+        facts_found = []
+        for line in raw_text.split('\n'):
+            line = line.strip()
+            if line.startswith('-'):
+                fact = line.lstrip('- ').strip()
+
+                # 3. Strict filtering: ignore garbage, "NONE", or "NO_FACTS" masquerading as facts
+                if (len(fact) > 5 and
+                    "NONE" not in fact.upper() and
+                    "NO_FACTS" not in fact.upper()):
+                    facts_found.append(fact)
+
+        # 4. Save valid facts
+        if not facts_found:
+            print("[MEMORY] ℹ️ No valid facts parsed from LLM response.")
+        else:
+            print(f"[MEMORY] 📝 Found {len(facts_found)} valid fact(s)")
+            for fact in facts_found:
+                print(f"[MEMORY] 💾 Saving fact: {fact}")
+                save_fact(fact)
+
+        print("[MEMORY] ✅ EXTRACTION COMPLETE")
+        print("="*60 + "\n")
+
+    except Exception as e:
+        print(f"\n[MEMORY] ❌ EXTRACTION FAILED: {e}")
+        import traceback
+        traceback.print_exc()
+        print("="*60 + "\n")
 # ==========================================
-# 1. TOOL DEFINITIONS & IMPLEMENTATIONS
+# 1. RESTORING THE HUMAN VOICE (PIPER OVERRIDE)
 # ==========================================
+# This function overrides the imported speak_text from test_tts.py.
+# Python will use THIS version because it is defined after the import.
+
 def speak_text(text: str):
     print(f"🗣️ Speaking: {text}")
 
-    #Path to the piper binary and voice model
+    # Path to the piper binary and voice model
     piper_binary = "./piper/piper"
     voice_model = "en_US-lessac-medium.onnx"
     output_file = "output.wav"
 
-    #Check if binary exists
+    # Check if binary exists
     if not os.path.exists(piper_binary):
         print("[WARNING] PIPER BINARY NOT FOUND. FALLING BACK TO ROBO-VOICE.")
-        subprocess.run(["enspeak-ng", "-s", "150", text], check = True, stderr=subprocess.DEVNULL)
+        subprocess.run(["espeak-ng", "-s", "150", text], check=True, stderr=subprocess.DEVNULL)
         return
 
     try:
-        #Calling Piper CLI
-        #Passing text via stdin (input=text.encode('utf-8'))
+        # Calling Piper CLI
         subprocess.run(
             [piper_binary, "--model", voice_model, "--output_file", output_file],
             input=text.encode('utf-8'),
             check=True,
             stderr=subprocess.DEVNULL
         )
-        subprocess.run(["aplay", "-q", "output.wav"], check=True,stderr=subprocess.DEVNULL)
+        subprocess.run(["aplay", "-q", "output.wav"], check=True, stderr=subprocess.DEVNULL)
         return
     except Exception as e:
-            print(f"[WARNING] piper failed ({e}). Falling back to ROBO-VOICE🤖")
+        print(f"[WARNING] piper failed ({e}). Falling back to ROBO-VOICE🤖")
 
-    # Bypass Python wrappers entirely. Call the Linux binary directly.
-    # -s 150 sets the speed to 150 words per minute so it doesn't sound too slow.
+    # Fallback to espeak-ng if Piper crashes
     try:
         subprocess.run(["espeak-ng", "-s", "150", text], check=True, stderr=subprocess.DEVNULL)
     except FileNotFoundError:
-        # Fallback just in case your system names it 'espeak'
         subprocess.run(["espeak", "-s", "150", text], check=True)
 
+@tool
 def read_local_file(filepath: str) -> str:
     """Reads the content of a local text file."""
     try:
@@ -56,134 +146,119 @@ def read_local_file(filepath: str) -> str:
     except Exception as e:
         return f"Error reading file: {str(e)}"
 
+@tool
 def web_search(query: str) -> str:
+    """Searches the internet fora given query using DukcDuckGO."""
     try:
         with DDGS() as ddgs:
-            raw_results = [r for r in ddgs.text(query, max_results=3)]
+            raw_results = list(ddgs.text(query, max_results=3))
+            print(f"[DEBUG] Raw DDGS Results Count: {len(raw_results)}")
 
             if not raw_results:
+                print("[DEBUG] DuckDuckGo returned ZERO results.")
                 return "SYSTEM_MESSAGE: No search results found for this query."
 
-            formatted_results = f"Search rsults for '{query}':\n"
+            formatted_results = "Search Results:\n"
             for i, result in enumerate(raw_results, start=1):
-                title = result.get('title', 'No Title')
-                body = result.get('body','No Description')
-                link = result.get('href', 'No Link')
-                formatted_results += f"{i}. {title}\n Summary: {body}\n Source: {link}\n\n"
-
+                title = result.get('title', '')
+                body = result.get('body','')
+                #link section removed to save tokens and prevent TTS from reading URLs.
+                formatted_results += f"Fact {i}: {title}. {body}\n"
+            print(f"[DEBUG] Formatted string ready for LLM.")
             return formatted_results
     except Exception as e:
+        print(f"[DEBUG] TOOL CRASHED: {str(e)}")
         return f"SYSTEM_ERROR: Web search failed. Error: {str(e)}"
-
-# This JSON schema tells the LLM *how* it is allowed to use the tools.
-TOOLS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "read_local_file",
-            "description": "Reads the content of a local text file given its path.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "filepath": {"type": "string", "description": "The exact path to the file, e.g., 'notes.txt'"}
-                },
-                "required": ["filepath"]
-            }
-        }
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "web_search",
-            "description": "Searches the internet for a given query.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string", "description": "The search query"}
-                },
-                "required": ["query"]
-            }
-        }
-    }
-]
-
-# Map string names to actual Python functions
-AVAILABLE_FUNCTIONS = {
-    "read_local_file": read_local_file,
-    "web_search": web_search
-}
 
 # ==========================================
 # 2. THE AGENT BRAIN (REACT LOOP)
 # ==========================================
-def run_agent(user_input: str, model: str = "qwen2.5:3b"):
-    # Initialize conversation history
-    messages = [{"role": "user", "content": user_input}]
+# In small local models it is important to for Temperature to be 0
+llm = ChatOllama(
+    model='qwen2.5:3b',
+    temperature=0,
+)
 
-    print(f"\n[USER] {user_input}")
+#Persistent SQLite Memory
+#For SQLite to work safely check_same_thread=False is required
+conn = sqlite3.connect("nitro_memory.sqlite", check_same_thread=False)
+memory = SqliteSaver(conn)
 
-    # Step A: Ask the LLM what to do
-    response = requests.post("http://localhost:11434/api/chat", json={
-        "model": model,
-        "messages": messages,
-        "tools": TOOLS,
-        "stream": False
-    }, timeout = 300).json()
+#System prompt tailored for a voice-first local agent
+system_prompt = """You are Nitro, a local AI assistant. Your responses will be spoken aloud.
+STRICT RULES:
+1. Keep answers under 3 sentences.
+2. No markdown, no URLs, no asterisks. Speak in plain, conversational text.
+3. If you don't know something, say so plainly.
+"""
 
-    if "error" in response:
-        print(f"[SYSTEM ERROR] Ollama failed: {response['error']}")
-        return "Currently Offline.. .. .. \nUser, Please ensure that the model is downloaded and ready."
-    assistant_message = response["message"]
+#Dynamic Prompt function
+def get_dynamic_prompt():
+    facts = load_facts()
+    if not facts:
+        return system_prompt
+    facts_text = "\n".join([f"- {fact}" for fact in facts])
+    return f"""{system_prompt}
 
-    #Debugging Code for checking model hallucinations
-    print(f"[DEBUG] Keys in message: {assistant_message.keys()}")
-    print(f"[DEBUG] Raw content: {assistant_message.get('content', 'NO CONTENT')[:200]}...")
+    CRITICAL USER CONTEXT (Memorized Facts):
+    {facts_text}
 
-    # Step B: Check if the LLM decided to use a tool
-    if "tool_calls" in assistant_message:
-        for tool_call in assistant_message["tool_calls"]:
-            func_name = tool_call["function"]["name"]
-            func_args = tool_call["function"]["arguments"]
+    Use this context to personalize yourr responses.
+    """
 
-            print(f"[AGENT] Decided to use tool: '{func_name}' with args: {func_args}")
+#Replacing manual 'requests.post' ReAct loop. Creating an agent.
+#Automatically handling: 1.Checking if tool is needed, 2. Running the tool, 3. Feeding it back, 4. Saving to memory
+agent = create_react_agent(
+    model=llm,
+    tools= [read_local_file, web_search],
+    checkpointer=memory,
+    prompt=system_prompt
+)
 
-            # Step C: Execute the tool
-            if func_name in AVAILABLE_FUNCTIONS:
-                func = AVAILABLE_FUNCTIONS[func_name]
-                # Unpack dictionary into function arguments
-                tool_result = func(**func_args)
-                print(f"[TOOL RESULT] {tool_result[:100]}...") # Print first 100 chars
-            else:
-                tool_result = f"Error: Function '{func_name}' not found."
-
-            # Step D: Feed the result back to the LLM
-            messages.append(assistant_message)
-            messages.append({
-                "role": "tool",
-                "name": func_name,
-                "content": str(tool_result)
-            })
-
-            # Step E: Ask the LLM to generate the final human-readable response
-            final_response = requests.post("http://localhost:11434/api/chat", json={
-                "model": model,
-                "messages": messages,
-                "stream": False
-            }, timeout=300).json()
-
-            final_text = final_response["message"]["content"]
-
-            speak_text(final_text)
-            return final_text
-
-    # If no tool was needed, just return the direct answer
-    final_text = assistant_message["content"]
-    speak_text(final_text)
-    return final_text
-# ==========================================
-# 3. EXECUTION
-# ==========================================
+#=================================================
+# 3. Voice Interface
+# ================================================
 if __name__ == "__main__":
-    #Listening and Transcribing
-    response = run_agent(listen_and_transcribe())
-    print(f"\n[FINAL ANSWER] {response}")
+    print("\n Nitro is ONLINE and Ready..🤖🫡")
+
+    #Utilizing thread_id as session ID. The agent wil remember the conversation as long as the session id matches.
+    config = {"configurable": {"thread_id": "voice_agent_session_01"}}
+
+    try:
+       while True:
+          #Listen and Transcribe
+          print("\nNitro is awaiting instructions..")
+          user_input = listen_and_transcribe()
+
+          if not user_input or len(user_input.strip()) < 2:
+              print("...")
+              continue
+          exit_words = ['quit', 'exit','stop','shut down', 'power off', 'goodbye', 'shut up']
+          if any(word in user_input.lower() for word in exit_words):
+              print(f"\nPleasure serving you. Nitro Signing Off.🫡")
+              break
+
+          print(f"\nYou said : {user_input}")
+
+          #Process through LangGraph Agent (Handling memory and tools automatically.)
+          input_messages = [{"role": "user", "content": user_input}]
+
+          print("Nitro is thinking..🤔")
+          response = agent.invoke(
+              {"messages": input_messages},
+              config=config
+          )
+
+          #Spoken ressponse extraction
+          final_text = response["messages"][-1].content
+
+          #Vocalizing the response
+          print(f"\nAgent: {final_text}")
+          speak_text(final_text)
+
+          #BACKGROUND TASK: Extract and save long-term memory
+          print("\n[MEMORY] Analyzing conversation for facts...")
+          extract_and_remember(user_input,final_text)
+          print("[MEMORY] Analysis Complete.")
+    except KeyboardInterrupt:
+        print("\nInterruption Detected. Shutting Down.💀")
