@@ -1,20 +1,49 @@
 import json
 import threading
 import os
+import glob
+import time
 import subprocess
-import sqlite3
 import warnings
-from ddgs import DDGS
+import asyncio
+from dotenv import load_dotenv
+from langchain_groq import ChatGroq
 from langchain_ollama import ChatOllama
+from langchain_core.messages import SystemMessage
 from langchain_core.tools import tool
 from langgraph.prebuilt import create_react_agent
-from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from langchain_mcp_adapters.client import MultiServerMCPClient
+from langchain_mcp_adapters.tools import load_mcp_tools
 
 #Import your existing audio modules
-from test_audio.test_tts import speak_text
-from test_audio.test_stt import listen_and_transcribe
+from nitro_audio import speak_text, listen_and_transcribe
 
 warnings.filterwarnings("ignore", category=DeprecationWarning, message=".*create_react_agent.*")
+
+load_dotenv()
+groq_key = os.getenv("GROQ_API_KEY")
+
+# LLM backend: "ollama" (local) or "groq" (cloud). Override via env LLM_BACKEND.
+LLM_BACKEND = os.getenv("LLM_BACKEND", "ollama").lower()
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3.5:4b")
+OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
+
+
+def build_llm(temperature: float = 0.1):
+    """Create the chat model based on the configured backend."""
+    if LLM_BACKEND == "groq":
+        return ChatGroq(
+            model="openai/gpt-oss-120b",
+            api_key=os.getenv("GROQ_API_KEY"),
+            temperature=temperature,
+        )
+    # Default: local Ollama
+    return ChatOllama(
+        model=OLLAMA_MODEL,
+        base_url=OLLAMA_BASE_URL,
+        temperature=temperature,
+    )
 
 #=============================================
 # 0. Long Term Memory Manager (Facts Storage)
@@ -53,8 +82,7 @@ Agent: {agent_response}
 """
 
     try:
-        from langchain_ollama import ChatOllama
-        extractor_llm = ChatOllama(model="qwen2.5:3b", temperature=0.1)
+        extractor_llm = build_llm(temperature=0.0)
 
         print("[MEMORY] 🧠 Calling LLM...")
         response = extractor_llm.invoke(extraction_prompt)
@@ -101,164 +129,183 @@ Agent: {agent_response}
 # ==========================================
 # 1. RESTORING THE HUMAN VOICE (PIPER OVERRIDE)
 # ==========================================
-# This function overrides the imported speak_text from test_tts.py.
-# Python will use THIS version because it is defined after the import.
+llm = build_llm(temperature=0.1)
+print(f"[LLM] Backend: {LLM_BACKEND} | Model: {OLLAMA_MODEL if LLM_BACKEND != 'groq' else 'openai/gpt-oss-120b'}")
 
-def speak_text(text: str):
-    print(f"🗣️ Speaking: {text}")
+# (Unused legacy handle kept harmlessly; actual memory is created in main())
+# memory = AsyncSqliteSaver.from_conn_string("nitro_memory.sqlite")
 
-    # Path to the piper binary and voice model
-    piper_binary = "./piper/piper"
-    voice_model = "en_US-lessac-medium.onnx"
-    output_file = "output.wav"
-
-    # Check if binary exists
-    if not os.path.exists(piper_binary):
-        print("[WARNING] PIPER BINARY NOT FOUND. FALLING BACK TO ROBO-VOICE.")
-        subprocess.run(["espeak-ng", "-s", "150", text], check=True, stderr=subprocess.DEVNULL)
-        return
-
-    try:
-        # Calling Piper CLI
-        subprocess.run(
-            [piper_binary, "--model", voice_model, "--output_file", output_file],
-            input=text.encode('utf-8'),
-            check=True,
-            stderr=subprocess.DEVNULL
-        )
-        subprocess.run(["aplay", "-q", "output.wav"], check=True, stderr=subprocess.DEVNULL)
-        return
-    except Exception as e:
-        print(f"[WARNING] piper failed ({e}). Falling back to ROBO-VOICE🤖")
-
-    # Fallback to espeak-ng if Piper crashes
-    try:
-        subprocess.run(["espeak-ng", "-s", "150", text], check=True, stderr=subprocess.DEVNULL)
-    except FileNotFoundError:
-        subprocess.run(["espeak", "-s", "150", text], check=True)
-
-@tool
-def read_local_file(filepath: str) -> str:
-    """Reads the content of a local text file."""
-    try:
-        with open(filepath, 'r', encoding='utf-8') as f:
-            return f.read()
-    except Exception as e:
-        return f"Error reading file: {str(e)}"
-
-@tool
-def web_search(query: str) -> str:
-    """Searches the internet fora given query using DukcDuckGO."""
-    try:
-        with DDGS() as ddgs:
-            raw_results = list(ddgs.text(query, max_results=3))
-            print(f"[DEBUG] Raw DDGS Results Count: {len(raw_results)}")
-
-            if not raw_results:
-                print("[DEBUG] DuckDuckGo returned ZERO results.")
-                return "SYSTEM_MESSAGE: No search results found for this query."
-
-            formatted_results = "Search Results:\n"
-            for i, result in enumerate(raw_results, start=1):
-                title = result.get('title', '')
-                body = result.get('body','')
-                #link section removed to save tokens and prevent TTS from reading URLs.
-                formatted_results += f"Fact {i}: {title}. {body}\n"
-            print(f"[DEBUG] Formatted string ready for LLM.")
-            return formatted_results
-    except Exception as e:
-        print(f"[DEBUG] TOOL CRASHED: {str(e)}")
-        return f"SYSTEM_ERROR: Web search failed. Error: {str(e)}"
-
-# ==========================================
-# 2. THE AGENT BRAIN (REACT LOOP)
-# ==========================================
-# In small local models it is important to for Temperature to be 0
-llm = ChatOllama(
-    model='qwen2.5:3b',
-    temperature=0,
-)
-
-#Persistent SQLite Memory
-#For SQLite to work safely check_same_thread=False is required
-conn = sqlite3.connect("nitro_memory.sqlite", check_same_thread=False)
-memory = SqliteSaver(conn)
-
-#System prompt tailored for a voice-first local agent
-system_prompt = """You are Nitro, a local AI assistant. Your responses will be spoken aloud.
-STRICT RULES:
-1. Keep answers under 3 sentences.
-2. No markdown, no URLs, no asterisks. Speak in plain, conversational text.
-3. If you don't know something, say so plainly.
+system_prompt = """You are Nitro, a helpful AI assistant.
+Answer the user's question directly. If you need current information, use your available search tool.
+Keep your final response short and natural for speaking.
 """
 
-#Dynamic Prompt function
-def get_dynamic_prompt():
+#Dynamic Prompt Function
+def get_dynamic_prompt(state: dict):
+    """Build the prompt for the agent.
+
+    IMPORTANT: create_react_agent's prompt callable must return a list of
+    messages (or a Runnable/PromptValue). Returning a raw string makes the
+    model see the system instructions as plain input without a system role,
+    which causes the LLM to echo/acknowledge them instead of answering.
+    """
     facts = load_facts()
     if not facts:
-        return system_prompt
-    facts_text = "\n".join([f"- {fact}" for fact in facts])
-    return f"""{system_prompt}
+        prompt_text = system_prompt
+    else:
+        facts_text = "\n".join([f"- {fact}" for fact in facts])
+        prompt_text = f"""{system_prompt}
 
-    CRITICAL USER CONTEXT (Memorized Facts):
-    {facts_text}
+CRITICAL USER CONTEXT (Memorized Facts):
+{facts_text}
 
-    Use this context to personalize yourr responses.
-    """
+Use this context to personalize your responses.
+"""
+    # Return messages list: system message + existing conversation messages
+    return [SystemMessage(content=prompt_text)] + list(state.get("messages", []))
 
-#Replacing manual 'requests.post' ReAct loop. Creating an agent.
-#Automatically handling: 1.Checking if tool is needed, 2. Running the tool, 3. Feeding it back, 4. Saving to memory
-agent = create_react_agent(
-    model=llm,
-    tools= [read_local_file, web_search],
-    checkpointer=memory,
-    prompt=system_prompt
-)
-
-#=================================================
-# 3. Voice Interface
-# ================================================
-if __name__ == "__main__":
-    print("\n Nitro is ONLINE and Ready..🤖🫡")
-
-    #Utilizing thread_id as session ID. The agent wil remember the conversation as long as the session id matches.
-    config = {"configurable": {"thread_id": "voice_agent_session_01"}}
-
+#============================================================
+#  2. MCP TOOL LOADER (NETWORKED TOOLS)
+# ===========================================================
+async def get_mcp_tools():
+    """Dynamically load tools from the homeserver MCP."""
+    print("🔌 Connecting to Homeserver MCP (SearXNG)...")
     try:
-       while True:
-          #Listen and Transcribe
-          print("\nNitro is awaiting instructions..")
-          user_input = listen_and_transcribe()
+        mcp_client = MultiServerMCPClient(
+            connections={
+                "homeserver": {
+                    "transport": "sse",
+                    "url": "http://192.168.101.20:8000/sse"
+                }
+            }
+        )
 
-          if not user_input or len(user_input.strip()) < 2:
-              print("...")
-              continue
-          exit_words = ['quit', 'exit','stop','shut down', 'power off', 'goodbye', 'shut up']
-          if any(word in user_input.lower() for word in exit_words):
-              print(f"\nPleasure serving you. Nitro Signing Off.🫡")
-              break
+        # Get tools
+        tools = await mcp_client.get_tools()
+        print(f"Loaded {len(tools)} MCP tools: {[t.name for t in tools]}")
+        return tools
+    except Exception as e:
+        print(f"Failed to load MCP tools: {e}")
+        import traceback
+        traceback.print_exc()
+        return []
 
-          print(f"\nYou said : {user_input}")
+# =============================================================
+# ASYNC VOICE INTERFACE LOOP
+# =============================================================
+async def main():
 
-          #Process through LangGraph Agent (Handling memory and tools automatically.)
-          input_messages = [{"role": "user", "content": user_input}]
+    print("Scanning for any corrupted memory..")
+    sqlite_files = glob.glob("*.sqlite")
+    for f in sqlite_files:
+        abs_path = os.path.abspath(f)
+        print(f" Deleting: {abs_path}")
+        os.remove(abs_path)
+    if not sqlite_files:
+        print(" No local .sqlite files found.")
 
-          print("Nitro is thinking..🤔")
-          response = agent.invoke(
-              {"messages": input_messages},
-              config=config
-          )
+    # 1. Load the NEW networked tools
+    networked_tools = await get_mcp_tools()
 
-          #Spoken ressponse extraction
-          final_text = response["messages"][-1].content
+    if not networked_tools:
+        print("No tools loaded. Exiting.")
+        return
 
-          #Vocalizing the response
-          print(f"\nAgent: {final_text}")
-          speak_text(final_text)
+    # Initialize async memory using a context manager
+    async with AsyncSqliteSaver.from_conn_string("nitro_memory_FRESH.sqlite") as memory:
 
-          #BACKGROUND TASK: Extract and save long-term memory
-          print("\n[MEMORY] Analyzing conversation for facts...")
-          extract_and_remember(user_input,final_text)
-          print("[MEMORY] Analysis Complete.")
-    except KeyboardInterrupt:
-        print("\nInterruption Detected. Shutting Down.💀")
+        # 2. IMPORTANT: Ensure ONLY these tools are passed to the agent
+        agent = create_react_agent(model=llm,
+            tools=networked_tools,
+            checkpointer=memory,
+            prompt=get_dynamic_prompt
+        )
+
+        print("\n Nitro is ONLINE and Ready..🤖🫡")
+
+        # Utilizing thread_id as session ID. The agent will remember the conversation as long as the session id matches.
+        config = {"configurable": {"thread_id": "voice_agent_session_01"}}
+
+        try:
+            while True:
+                # Listen and Transcribe (run in thread to not block async loop)
+                print("\nNitro is awaiting instructions..")
+                user_input = await asyncio.to_thread(listen_and_transcribe)
+                print(f"\nYou said : {user_input}")
+
+                if not user_input or user_input.lower() in ["exit", "quit", "stop", "shut up", "shut down", "goodbye", "power off"]:
+                    print("Nitro powering down.🫡")
+                    break
+
+                print("Nitro is thinking..🤔")
+                # Process through LangGraph Agent (Handling memory and tools automatically.)
+                input_messages = [{"role": "user", "content": user_input}]
+
+                # Using unique thread every time using timestamp
+                current_thread_id = f"nitro_run_{int(time.time())}"
+                run_config = {
+                    "configurable": {
+                        "thread_id": current_thread_id
+                    },
+                    "recursion_limit": 10 # Forces agent to stop after 15 steps
+                }
+                print(f"[DEBUG] Using FRESH Thread ID: {current_thread_id}")
+
+                try:
+                    print("[DEBUG] Starting LangGraph stream...")
+                    final_text = ""
+
+                    # Stream the agent's thoughts
+                    async for chunk in agent.astream(
+                        {"messages": input_messages},
+                        config=run_config  # FIX 1: Use the dynamic run_config here!
+                    ):
+                        for node, node_data in chunk.items():
+                            print(f"\n[STEP] Node: {node}")
+                            for msg in node_data.get("messages", []):
+                                print(f"  -> Type: {msg.type}")
+                                if hasattr(msg, 'tool_calls') and msg.tool_calls:
+                                    print(f"  -> 🛠️ TOOL CALL: {msg.tool_calls}")
+                                elif msg.type == "tool":
+                                    print(f"  -> 📄 TOOL RESULT: {msg.content[:200]}...")
+                                elif msg.type == "ai":
+                                    print(f"  -> 🤖 AI RESPONSE: {msg.content[:200]}...")
+
+                                    # Capture the final text directly from the AI message
+                                    if not msg.tool_calls:
+                                        final_text = msg.content
+
+                    if not final_text:
+                        final_text = "I processed your request, but I didn't generate a spoken response."
+
+                    print(f"\n✅ FINAL ANSWER: {final_text}")
+                    await asyncio.to_thread(speak_text, final_text)
+
+                except asyncio.TimeoutError:
+                    print("\n[ERROR] Agent call timed out after 120 seconds.")
+                    final_text = "Sorry, I'm having trouble processing that right now."
+                    print(f"\nAgent: {final_text}")
+                    await asyncio.to_thread(speak_text, final_text)
+                    continue
+
+                except Exception as e:
+                    if "recursion" in str(e).lower() or "GraphRecursionError" in str(e):
+                        final_text = "I tried searching the web, but I couldn't find a clear answer to that."
+                    else:
+                        final_text = "I encountered an error. Please try again."
+
+                    print(f"\n[ERROR] Agent stopped: {e}")
+                    print(f"\nAgent: {final_text}")
+                    await asyncio.to_thread(speak_text, final_text)
+                    continue
+
+                    # BACKGROUND TASK: Extract and save long-term memory
+                print("\n[MEMORY] Analyzing conversation for facts...")
+                await asyncio.to_thread(extract_and_remember, user_input, final_text)
+                print("[MEMORY] Analysis Complete.")
+
+        except KeyboardInterrupt:
+            print("\nInterruption Detected. Shutting Down.💀")
+
+if __name__ == "__main__":
+    asyncio.run(main())
