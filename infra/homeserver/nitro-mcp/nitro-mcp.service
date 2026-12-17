@@ -1,0 +1,16 @@
+[Unit]
+Description=Nitro MCP Server
+After=network.target
+
+[Service]
+Type=simple
+User=sambid
+WorkingDirectory=/home/sambid/nitro-mcp
+# Optional: /etc/nitro-mcp.env can set MCP_HOST/MCP_PORT/SEARXNG_URL
+EnvironmentFile=-/etc/nitro-mcp.env
+ExecStart=/home/sambid/nitro-mcp/venv/bin/python server.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

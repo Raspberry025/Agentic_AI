@@ -1,0 +1,31 @@
+use_default_settings: true
+
+server:
+  # CHANGE ME: generate with `openssl rand -hex 32`
+  secret_key: "change-me"
+  image_proxy: true
+  limiter: false
+
+search:
+  formats:
+    - html
+    - json
+
+general:
+  instance_name: "Nitro Search"
+  contact_url: false
+
+engines:
+  # Disable the flaky, rate-limited ones
+  - name: duckduckgo
+    disabled: true
+  - name: google
+    disabled: true
+
+  # Enable reliable, privacy-friendly alternatives
+  - name: wikipedia
+    disabled: false
+  - name: brave
+    disabled: false
+  - name: mojeek
+    disabled: false
